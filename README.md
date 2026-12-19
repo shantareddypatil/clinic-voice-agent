@@ -16,20 +16,7 @@ Built with LiveKit Agents, Gemini Live, LangGraph and SQLite. You can call it fr
 
 ## How it works
 
-```mermaid
-flowchart LR
-    C[Caller] <-->|speech| V[voice.py<br/>LiveKit + Gemini Live]
-    C -.->|asks for a call pass| W[web/<br/>call page and passes]
-    T[Tester] <-->|typing| X[chat.py<br/>LangGraph + Gemini]
-    V --> A[agent/<br/>prompt, tools, confirmation rule]
-    X --> A
-    V -.->|handoff| H[Clinic staff]
-    A --> B[booking.py<br/>booking rules]
-    A --> R[records.py<br/>messages, statistics, privacy]
-    B --> D[(SQLite)]
-    R --> D
-    S[Staff] --> M[admin.py<br/>report, messages] --> R
-```
+![Architecture: the caller's voice goes through LiveKit Cloud to Gemini Live. Python booking rules prepare, ask and confirm before saving to SQLite. Clinic staff get messages and call reports, and a text chat uses the same rules.](docs/architecture.png)
 
 The LLM handles the conversation. Code decides the facts and controls what gets saved.
 

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Call Sunrise Clinic</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px;
+         font: 17px/1.5 system-ui, "Noto Sans Kannada", "Noto Sans Devanagari", sans-serif;
+         background: #f3f6f4; color: #17261f; }
+  main { width: 100%; max-width: 440px; }
+  h1 { margin: 0; font-size: 30px; line-height: 1.2; }
+  p { margin: 8px 0 0; }
+  .muted { color: #55655d; }
+  button { width: 100%; margin-top: 24px; padding: 16px; border: 0; border-radius: 10px;
+           font: inherit; font-weight: 600; color: #fff; background: #146c43; cursor: pointer; }
+  button.end { background: #b3261e; }
+  button:disabled { opacity: .6; cursor: default; }
+  button:focus-visible { outline: 3px solid #17261f; outline-offset: 3px; }
+  #status { min-height: 26px; margin-top: 14px; }
+  #words { list-style: none; margin: 14px 0 0; padding: 0; max-height: 45vh; overflow-y: auto; }
+  #words li { padding: 10px 0; border-top: 1px solid #d5ded9; overflow-wrap: anywhere; }
+  #words b { display: block; font-size: 14px; color: #55655d; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sunrise Clinic</h1>
+  <p class="muted">Talk to our AI assistant in Kannada, Hindi or English. This is a demo, so please use a made-up name and phone number.</p>
+  <button id="call">Call the clinic</button>
+  <p id="status" role="status"></p>
+  <ul id="words"></ul>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.26.3/dist/livekit-client.umd.min.js"></script>
+<script>
+const button = document.getElementById("call");
+const status = document.getElementById("status");
+const words = document.getElementById("words");
+let room = null;
+
+function ended(message) {
+  document.querySelectorAll("audio").forEach(a => a.remove());
+  room = null;
+  button.textContent = "Call the clinic";
+  button.className = "";
+  button.disabled = false;
+  status.textContent = message;
+}
+
+function showWords(segments, speaker) {
+  for (const s of segments) {
+    let line = document.getElementById(s.id);
+    if (!line) {
+      line = document.createElement("li");
+      line.id = s.id;
+      const name = document.createElement("b");
+      name.textContent = speaker && speaker.isLocal ? "You" : "Clinic";
+      line.append(name, document.createElement("span"));
+      words.append(line);
+    }
+    line.lastChild.textContent = s.text;
+    words.scrollTop = words.scrollHeight;
+  }
+}
+
+async function startCall() {
+  button.disabled = true;
+  words.replaceChildren();
+  status.textContent = "Connecting…";
+  const call = new LivekitClient.Room();
+  const { RoomEvent } = LivekitClient;
+  call.on(RoomEvent.TrackSubscribed, track => {
+    if (track.kind === "audio") { document.body.append(track.attach()); status.textContent = "Connected. You can speak now."; }
+  });
+  call.on(RoomEvent.TranscriptionReceived, showWords);
+  call.on(RoomEvent.Disconnected, () => { if (room) ended("Call ended."); });
+  try {
+    const response = await fetch("/call", { method: "POST" });
+    if (!response.ok) throw new Error("server");
+    const { url, token } = await response.json();
+    await call.connect(url, token);
+    await call.localParticipant.setMicrophoneEnabled(true);
+    room = call;
+    button.textContent = "End call";
+    button.className = "end";
+    button.disabled = false;
+    status.textContent = "Ringing…";
+  } catch (error) {
+    call.disconnect();
+    ended(error.name === "NotAllowedError"
+      ? "Please allow the microphone, then call again."
+      : "The call could not connect. Please try again.");
+  }
+}
+
+button.onclick = () => room ? room.disconnect() : startCall();
+</script>
+</body>
+</html>

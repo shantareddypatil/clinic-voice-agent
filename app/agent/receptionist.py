@@ -1,5 +1,4 @@
 """The brain, shared by the text bot and the voice bot: tools and safety rules."""
-import os
 import uuid
 from contextlib import closing
 from datetime import date, datetime
@@ -8,20 +7,22 @@ from langchain.agents import create_agent
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
+from app.agent import otp
 from app.agent.prompt import CLINIC_INFO, PROMPT
-from app.database import booking, records
+from app.database import booking, db, records
 
-DB_PATH = os.getenv("DB_PATH", "clinic.db")
+DATABASE = None  # a SQLite path or PostgreSQL URL; None means DATABASE_URL or DB_PATH from .env
 
 
-def _db():
+def open_db():
     # A new connection per tool call, because tools may run in other threads.
-    return closing(records.connect(DB_PATH))
+    return closing(records.connect(DATABASE or db.default_target()))
+
 
 
 def prepare_db():
     """Make sure the next two weeks have slots, and delete old personal data."""
-    with _db() as conn:
+    with open_db() as conn:
         records.delete_old(conn)
         booking.add_slots(conn, date.today(), days=14)
 
@@ -36,6 +37,13 @@ def _spaced(digits):
 
 
 NOBODY = {"ok": False, "error": "nobody_available", "next_step": "offer_to_take_a_message"}
+NOT_VERIFIED = {"ok": False, "error": "phone_not_verified", "next_step": "send_code_to_their_number"}
+GIVE_UP = "offer_to_connect_to_staff"
+
+
+def demo_sms(phone, text):
+    """No paid SMS service, so the 'SMS' is printed where the tester can see it."""
+    print(f"\n   [demo SMS to number ending {phone[-4:]}] {text}\n", flush=True)
 
 
 class Call:
@@ -51,6 +59,8 @@ class Call:
         self.stage = None  # "prepared" -> "read_out" -> "answered"
         self.last_words = ""  # what the customer said last, used to check phone digits
         self.outcomes = []  # what was achieved, for the call report
+        self.phone_check = otp.PhoneCheck()
+        self.send_sms = demo_sms  # channels/voice.py shows it on the web call page instead
 
     # The text and voice apps report who spoke. The LLM cannot call these.
     def bot_spoke(self):
@@ -98,16 +108,50 @@ class Call:
             return {"ok": False, "error": "invalid_date"}
         if wanted.weekday() == booking.CLOSED_WEEKDAY:
             return {"ok": True, "slots": [], "reason": "clinic_closed_on_sunday"}
-        with _db() as conn:
+        with open_db() as conn:
             slots = booking.check_slots(conn, wanted.isoformat())
         return {"ok": True, "slots": [{"slot_id": s["id"], "when": _when(s["start"])} for s in slots]}
 
+    def send_code(self, phone: str) -> dict:
+        """Send a one-time code by SMS, to check the customer owns this phone. phone is 10 digits, or "caller_id"."""
+        number = self._phone(phone)
+        if not number:
+            return {"ok": False, "error": "invalid_phone"}
+        if self.phone_check.verified == number:
+            return {"ok": True, "already_verified": True}
+        code = self.phone_check.new_code(number)
+        if not code:
+            return {"ok": False, "error": "too_many_codes", "next_step": GIVE_UP}
+        try:
+            self.send_sms(number, f"Your Sunrise Clinic code is {code}. It works for 5 minutes.")
+        except Exception:
+            return {"ok": False, "error": "sms_not_sent", "next_step": GIVE_UP}
+        # The code itself is never returned: the LLM must not know it.
+        return {"ok": True, "sent_to": self._phone_label(number), "next_step": "ask_for_the_6_digit_code"}
+
+    def check_code(self, code: str) -> dict:
+        """Check the code the customer read out from the SMS."""
+        digits = booking.only_digits(code)
+        if len(digits) != otp.DIGITS:
+            heard = booking.only_digits(self.last_words)  # the LLM may drop a digit
+            if len(heard) != otp.DIGITS:
+                return {"ok": False, "error": "ask_for_all_6_digits"}
+            digits = heard
+        error = self.phone_check.check(digits)
+        if error == "wrong_code":
+            return {"ok": False, "error": error, "next_step": "ask_them_to_read_it_again"}
+        if error == "no_code_sent":
+            return {"ok": False, "error": error}
+        if error:
+            return {"ok": False, "error": error, "next_step": "offer_a_new_code_or_staff"}
+        return {"ok": True, "verified": self._phone_label(self.phone_check.verified)}
+
     def find_bookings(self) -> dict:
-        """Find the upcoming bookings made with the number the customer is calling from."""
-        if not self.caller_phone:
-            return {"ok": False, "error": "caller_number_hidden_offer_to_connect_to_staff"}
-        with _db() as conn:
-            rows = booking.find_bookings(conn, self.caller_phone)
+        """Find the upcoming bookings of the verified phone number."""
+        if not self.phone_check.verified:
+            return NOT_VERIFIED
+        with open_db() as conn:
+            rows = booking.find_bookings(conn, self.phone_check.verified)
         return {
             "ok": True,
             "bookings": [
@@ -121,7 +165,7 @@ class Call:
         number = self._phone(phone)
         if not number:
             return {"ok": False, "error": "invalid_phone"}
-        with _db() as conn:
+        with open_db() as conn:
             start = booking.free_slot_start(conn, slot_id)
         if not start:
             return {"ok": False, "error": "slot_not_available"}
@@ -136,7 +180,9 @@ class Call:
 
     def prepare_reschedule(self, appointment_id: int, new_slot_id: int) -> dict:
         """Get a change of time ready. Saves nothing."""
-        with _db() as conn:
+        if not self.phone_check.verified:
+            return NOT_VERIFIED
+        with open_db() as conn:
             old = self._own_booking(conn, appointment_id)
             start = booking.free_slot_start(conn, new_slot_id)
         if not old:
@@ -144,8 +190,10 @@ class Call:
         if not start:
             return {"ok": False, "error": "slot_not_available"}
 
+        phone = self.phone_check.verified
+
         def save(conn):
-            return booking.reschedule(conn, appointment_id, self.caller_phone, new_slot_id)
+            return booking.reschedule(conn, appointment_id, phone, new_slot_id)
 
         return self._prepare(
             save, action="reschedule", name=old["name"], old_time=_when(old["start"]), new_time=_when(start)
@@ -153,13 +201,17 @@ class Call:
 
     def prepare_cancel(self, appointment_id: int) -> dict:
         """Get a cancellation ready. Saves nothing."""
-        with _db() as conn:
+        if not self.phone_check.verified:
+            return NOT_VERIFIED
+        with open_db() as conn:
             old = self._own_booking(conn, appointment_id)
         if not old:
             return {"ok": False, "error": "booking_not_found"}
 
+        phone = self.phone_check.verified
+
         def save(conn):
-            return booking.cancel(conn, appointment_id, self.caller_phone)
+            return booking.cancel(conn, appointment_id, phone)
 
         return self._prepare(save, action="cancel", name=old["name"], when=_when(old["start"]))
 
@@ -169,7 +221,7 @@ class Call:
             return {"ok": False, "error": "nothing_prepared"}
         if self.stage != "answered":  # the rule the LLM cannot skip
             return {"ok": False, "error": "say_the_details_and_wait_for_the_customer_to_answer"}
-        with _db() as conn:
+        with open_db() as conn:
             result = self.pending(conn)
         if result["ok"]:
             self.outcomes.append(self.action)
@@ -185,20 +237,22 @@ class Call:
         number = self._phone(phone)
         if not number:
             return {"ok": False, "error": "invalid_phone"}
-        with _db() as conn:
+        with open_db() as conn:
             records.save_message(conn, name, number, message)
         self.outcomes.append("message")
         return {"ok": True}
 
     def _own_booking(self, conn, appointment_id):
-        """Privacy rule: a caller can only see and change bookings under their own number."""
-        rows = booking.find_bookings(conn, self.caller_phone or "")
+        """Privacy rule: a caller can only see and change bookings of the number they proved."""
+        rows = booking.find_bookings(conn, self.phone_check.verified or "")
         return next((r for r in rows if r["appointment_id"] == appointment_id), None)
 
     def tools(self):
         return [
             self.check_phone,
             self.check_slots,
+            self.send_code,
+            self.check_code,
             self.find_bookings,
             self.prepare_booking,
             self.prepare_reschedule,

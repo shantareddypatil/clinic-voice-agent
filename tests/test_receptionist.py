@@ -1,6 +1,6 @@
 """Checks the tools and safety rules with a scripted model (no API key or cost)."""
 import asyncio
-from contextlib import closing
+import re
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,7 +10,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from livekit.agents import ToolError
 
-from app.agent import receptionist
+from app.agent import otp, receptionist
 from app.agent.prompt import greeting
 from app.channels import voice
 from app.database import booking, records
@@ -21,11 +21,35 @@ MONDAY = TODAY + timedelta(days=7 - TODAY.weekday())
 
 
 @pytest.fixture
-def call(tmp_path, monkeypatch):
-    monkeypatch.setattr(receptionist, "DB_PATH", str(tmp_path / "t.db"))
-    with closing(booking.connect(receptionist.DB_PATH)) as conn:
+def call(database, monkeypatch):
+    monkeypatch.setattr(receptionist, "DATABASE", database)
+    with receptionist.open_db() as conn:
         booking.add_slots(conn, MONDAY, days=1)
     return receptionist.Call("+91" + CALLER)
+
+
+def phone_inbox(call):
+    """Catch the demo SMS messages of a call."""
+    inbox = []
+    call.send_sms = lambda phone, text: inbox.append((phone, text))
+    return inbox
+
+
+def code_in(inbox):
+    return re.search(r"\d{6}", inbox[-1][1]).group()
+
+
+def verify(call, phone="caller_id"):
+    """The customer gets the code by SMS and reads it out."""
+    inbox = phone_inbox(call)
+    assert call.send_code(phone)["ok"]
+    assert call.check_code(code_in(inbox))["ok"]
+
+
+def saved_bookings(phone=CALLER):
+    """What is really in the database, without going through the bot."""
+    with receptionist.open_db() as conn:
+        return booking.find_bookings(conn, phone)
 
 
 def slots(call):
@@ -48,7 +72,7 @@ def test_cannot_save_before_customer_answers(call):
     assert call.confirm()["ok"] is False  # customer spoke before hearing the details
     call.bot_spoke()
     assert call.confirm()["ok"] is False  # customer has not answered yet
-    assert call.find_bookings()["bookings"] == []
+    assert saved_bookings() == []
     call.customer_spoke()
     assert call.confirm()["ok"] is True
     assert call.confirm()["error"] == "nothing_prepared"  # one yes saves only one change
@@ -67,10 +91,10 @@ def test_reschedule_and_cancel(call):
     first, second = slots(call)[:2]
     call.prepare_booking("Ravi", "caller_id", first)
     booked = customer_says_yes(call)["appointment_id"]
+    verify(call)
     assert call.prepare_reschedule(booked, second)["ok"]
     assert customer_says_yes(call)["ok"]
     assert first in slots(call) and second not in slots(call)
-    assert receptionist.Call("9876543210").prepare_cancel(booked)["error"] == "booking_not_found"
     assert call.prepare_cancel(booked)["ok"]
     assert customer_says_yes(call)["ok"]
     assert call.find_bookings()["bookings"] == []
@@ -102,7 +126,7 @@ def test_llm_cannot_prepare_and_confirm_in_one_turn(call):
     receptionist.build_agent(model, call).invoke(
         {"messages": [("user", "just book it")]}, {"configurable": {"thread_id": "1"}}
     )
-    assert call.find_bookings()["bookings"] == []
+    assert saved_bookings() == []
 
 
 # ---- Phone numbers, dates and clinic information ----
@@ -160,6 +184,16 @@ def test_caller_id_from_phone_line_and_laptop(monkeypatch):
     assert asyncio.run(voice.get_caller_id(ctx)) is None
     ctx.is_fake_job = lambda: True
     assert asyncio.run(voice.get_caller_id(ctx)) == "+919845054321"
+
+
+def test_demo_sms_goes_to_the_web_page_only(monkeypatch):
+    def room_with(kind):
+        caller = SimpleNamespace(kind=kind)
+        return SimpleNamespace(is_fake_job=lambda: False, room=SimpleNamespace(remote_participants={"c": caller}))
+
+    assert voice.on_web_page(room_with(voice.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD))
+    assert not voice.on_web_page(room_with(voice.rtc.ParticipantKind.PARTICIPANT_KIND_SIP))
+    assert not voice.on_web_page(SimpleNamespace(is_fake_job=lambda: True))
 
 
 def test_voice_tools_match_text_tools(call):
@@ -228,16 +262,92 @@ def test_open_hours():
 def test_caller_cannot_see_or_change_other_peoples_bookings(call):
     call.prepare_booking("Ravi", "caller_id", slots(call)[0])
     booked = customer_says_yes(call)["appointment_id"]
-    for other in (receptionist.Call("9876543210"), receptionist.Call(None)):
-        assert not other.find_bookings().get("bookings")
-        assert other.prepare_reschedule(booked, slots(call)[0])["error"] == "booking_not_found"
-        assert other.prepare_cancel(booked)["error"] == "booking_not_found"
+    sita = receptionist.Call("9876543210")
+    verify(sita)  # Sita proves her own number, not Ravi's
+    assert sita.find_bookings()["bookings"] == []
+    assert sita.prepare_reschedule(booked, slots(call)[0])["error"] == "booking_not_found"
+    assert sita.prepare_cancel(booked)["error"] == "booking_not_found"
+
+
+# ---- One-time codes (OTP) ----
+
+def test_bookings_are_locked_until_the_code_is_checked(call):
+    call.prepare_booking("Ravi", "caller_id", slots(call)[0])  # booking needs no code
+    booked = customer_says_yes(call)["appointment_id"]
+    # Caller ID alone is not enough: it can be faked.
+    for result in (call.find_bookings(), call.prepare_cancel(booked), call.prepare_reschedule(booked, 1)):
+        assert result["error"] == "phone_not_verified"
+    verify(call)
+    assert [b["appointment_id"] for b in call.find_bookings()["bookings"]] == [booked]
+
+
+def test_the_llm_never_sees_the_code(call):
+    inbox = phone_inbox(call)
+    result = call.send_code("caller_id")
+    code = code_in(inbox)
+    assert inbox[0][0] == CALLER  # the SMS goes to the full number
+    assert code not in str(result) + call.prompt()
+    assert call.check_code(code) == {"ok": True, "verified": "the number you are calling from, ending 4 3 2 1"}
+
+
+def test_wrong_codes(call):
+    inbox = phone_inbox(call)
+    assert call.check_code("123456")["error"] == "no_code_sent"
+    call.send_code("caller_id")
+    code = code_in(inbox)
+    wrong = f"{(int(code) + 1) % 10 ** 6:06d}"
+    assert call.check_code(wrong)["error"] == "wrong_code"
+    assert call.check_code(wrong)["error"] == "wrong_code"
+    assert call.check_code(wrong)["error"] == "too_many_wrong_codes"
+    assert call.check_code(code)["ok"] is False  # that code is dead now
+    assert call.find_bookings()["error"] == "phone_not_verified"
+
+
+def test_only_three_codes_per_call(call):
+    phone_inbox(call)
+    for _ in range(otp.MAX_CODES):
+        assert call.send_code("caller_id")["ok"]
+    assert call.send_code("caller_id")["error"] == "too_many_codes"
+
+
+def test_code_expires_after_five_minutes(call):
+    now = [1000.0]
+    call.phone_check = otp.PhoneCheck(clock=lambda: now[0])
+    inbox = phone_inbox(call)
+    call.send_code("caller_id")
+    now[0] += otp.VALID_SECONDS + 1
+    assert call.check_code(code_in(inbox))["error"] == "code_expired"
+
+
+def test_code_spoken_in_kannada_and_digit_dropped_by_llm(call):
+    inbox = phone_inbox(call)
+    call.send_code("caller_id")
+    code = code_in(inbox)
+    call.customer_spoke("ಕೋಡ್ " + "".join(chr(0x0CE6 + int(d)) for d in code))
+    assert call.check_code(code[:5])["ok"]
+
+
+def test_hidden_caller_can_prove_another_number(call):
+    sita = receptionist.Call("9876543210")
+    sita.prepare_booking("Sita", "caller_id", slots(call)[0])
+    booked = customer_says_yes(sita)["appointment_id"]
+    web_caller = receptionist.Call(None)  # web calls have no caller ID
+    verify(web_caller, "98765 43210")
+    assert [b["appointment_id"] for b in web_caller.find_bookings()["bookings"]] == [booked]
+
+
+def test_sms_failure_is_reported(call):
+    def broken(phone, text):
+        raise ConnectionError("SMS service down")
+
+    call.send_sms = broken
+    assert call.send_code("caller_id")["error"] == "sms_not_sent"
 
 
 def test_call_record_has_no_full_number(call):
     record = records.CallRecord(CALLER)
     record.turns, record.replies = 3, [1.0, 2.0]
-    with closing(records.connect(receptionist.DB_PATH)) as conn:
+    with receptionist.open_db() as conn:
         record.save(conn, ["book"])
         row = dict(conn.execute("SELECT * FROM calls").fetchone())
     assert (row["caller"], row["avg_reply"], row["slowest_reply"]) == ("4321", 1.5, 2.0)
@@ -256,9 +366,9 @@ def test_reply_time_counts_each_answer_once():
 def test_delete_data(call):
     call.take_message("Ravi", "caller_id", "Please call me")
     call.take_message("Sita", "9876543210", "Report ready?")
-    with closing(records.connect(receptionist.DB_PATH)) as conn:
+    with receptionist.open_db() as conn:
         assert records.delete_person(conn, CALLER) == 1
         assert [r["name"] for r in conn.execute("SELECT name FROM messages")] == ["Sita"]
         conn.execute("UPDATE messages SET created = '2020-01-01T10:00'")
         records.delete_old(conn)
-        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"] == 0

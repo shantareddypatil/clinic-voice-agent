@@ -1,7 +1,8 @@
 """Booking rules for the voice bot. The LLM calls these; the database decides the facts."""
 import re
-import sqlite3
 from datetime import date, datetime, time, timedelta
+
+from app.database import db
 
 CLOSED_WEEKDAY = 6  # Sunday (Monday is 0)
 OPEN_HOURS = ((10, 13), (17, 19))  # 10 AM to 1 PM, 5 PM to 7 PM
@@ -14,11 +15,11 @@ def is_open(now: datetime) -> bool:
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS slots (
-    id INTEGER PRIMARY KEY,
+    id {ID},
     start TEXT NOT NULL UNIQUE              -- e.g. 2026-12-19T17:00
 );
 CREATE TABLE IF NOT EXISTS appointments (
-    id INTEGER PRIMARY KEY,
+    id {ID},
     slot_id INTEGER NOT NULL REFERENCES slots(id),
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
@@ -31,24 +32,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_booking_per_slot
 """
 
 
-def connect(path="clinic.db"):
-    conn = sqlite3.connect(path, timeout=5)  # wait up to 5s if another call is writing
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
+def connect(target=None):
+    """Open the database: a SQLite file path or a PostgreSQL URL."""
+    conn = db.Database(target or db.default_target())
+    conn.create_tables(SCHEMA)
     return conn
 
 
 def add_slots(conn, first_day: date, days=7, hours=(10, 11, 12, 17, 18)):
     """Create the clinic's slots. Closed on Sunday."""
-    with conn:
+    with conn.transaction():
         for n in range(days):
             day = first_day + timedelta(days=n)
             if day.weekday() == CLOSED_WEEKDAY:
                 continue
             for hour in hours:
                 start = datetime.combine(day, time(hour)).isoformat(timespec="minutes")
-                conn.execute("INSERT OR IGNORE INTO slots(start) VALUES (?)", (start,))
+                conn.execute("INSERT INTO slots(start) VALUES (?) ON CONFLICT (start) DO NOTHING", (start,))
 
 
 def only_digits(text: str) -> str:
@@ -84,7 +84,7 @@ def check_slots(conn, day: str) -> list[dict]:
            ORDER BY start""",
         (day + "T%", _now()),
     )
-    return [dict(r) for r in rows]
+    return rows.fetchall()
 
 
 def free_slot_start(conn, slot_id) -> str | None:
@@ -113,13 +113,14 @@ def book_appointment(conn, name, phone, slot_id, request_id) -> dict:
     if not _slot_is_open(conn, slot_id):
         return {"ok": False, "error": "slot_not_available"}
     try:
-        with conn:  # transaction: saves fully, or not at all
-            cur = conn.execute(
-                "INSERT INTO appointments(slot_id, name, phone, request_id) VALUES (?, ?, ?, ?)",
+        with conn.transaction():  # saves fully, or not at all
+            new = conn.execute(
+                """INSERT INTO appointments(slot_id, name, phone, request_id)
+                   VALUES (?, ?, ?, ?) RETURNING id""",
                 (slot_id, name, phone, request_id),
-            )
-        return {"ok": True, "appointment_id": cur.lastrowid}
-    except sqlite3.IntegrityError:
+            ).fetchone()
+        return {"ok": True, "appointment_id": new["id"]}
+    except db.IntegrityError:
         if saved := already_saved():  # the same request arrived twice together
             return {"ok": True, "appointment_id": saved["id"]}
         return {"ok": False, "error": "slot_taken"}
@@ -130,19 +131,19 @@ def reschedule(conn, appointment_id, phone, new_slot_id) -> dict:
     if not _slot_is_open(conn, new_slot_id):
         return {"ok": False, "error": "slot_not_available"}
     try:
-        with conn:
+        with conn.transaction():
             cur = conn.execute(
                 """UPDATE appointments SET slot_id = ?
                    WHERE id = ? AND phone = ? AND status = 'booked'""",
                 (new_slot_id, appointment_id, clean_phone(phone)),
             )
-    except sqlite3.IntegrityError:
+    except db.IntegrityError:
         return {"ok": False, "error": "slot_taken"}
     return {"ok": True} if cur.rowcount else {"ok": False, "error": "booking_not_found"}
 
 
 def cancel(conn, appointment_id, phone) -> dict:
-    with conn:
+    with conn.transaction():
         cur = conn.execute(
             """UPDATE appointments SET status = 'cancelled'
                WHERE id = ? AND phone = ? AND status = 'booked'""",
@@ -160,4 +161,4 @@ def find_bookings(conn, phone) -> list[dict]:
            ORDER BY s.start""",
         (clean_phone(phone), _now()),
     )
-    return [dict(r) for r in rows]
+    return rows.fetchall()

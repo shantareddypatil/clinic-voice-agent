@@ -7,7 +7,6 @@ delete-data PHONE   delete one person's appointments and messages
 """
 import argparse
 import sys
-from contextlib import closing
 
 from app.agent import receptionist
 from app.database import records
@@ -50,13 +49,13 @@ def main():
     commands.add_parser("delete-data").add_argument("phone")
     args = parser.parse_args()
 
-    with closing(records.connect(receptionist.DB_PATH)) as conn:
+    with receptionist.open_db() as conn:
         if args.command == "report":
             report(conn)
         elif args.command == "messages":
             messages(conn)
         elif args.command == "done":
-            with conn:
+            with conn.transaction():
                 found = conn.execute("UPDATE messages SET done = 1 WHERE id = ?", (args.id,)).rowcount
             print("Marked as handled." if found else "Message not found.")
         else:

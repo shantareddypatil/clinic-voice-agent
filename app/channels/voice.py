@@ -7,7 +7,6 @@ import asyncio
 import functools
 import os
 import time
-from contextlib import closing
 from datetime import datetime
 
 import numpy as np
@@ -22,6 +21,7 @@ from livekit.agents import (
     cli,
     function_tool,
 )
+from livekit import rtc
 from livekit.agents.beta.workflows import WarmTransferTask
 from livekit.agents.voice import io
 from livekit.plugins import google
@@ -61,6 +61,27 @@ async def get_caller_id(ctx: JobContext) -> str | None:
     # Some networks show the forwarding mobile as the caller. Every customer would then look
     # like the same person and could see each other's bookings, so treat it as hidden.
     return None if number == PUBLIC_NUMBER else number
+
+
+def on_web_page(ctx: JobContext) -> bool:
+    """True if the customer called from the web page, not from a phone."""
+    if ctx.is_fake_job():
+        return False
+    return any(p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP for p in ctx.room.remote_participants.values())
+
+
+def web_sms(ctx: JobContext, loop):
+    """Show the demo SMS on the call page, because there is no paid SMS service.
+    A real clinic would send it with an SMS provider here instead."""
+
+    def send(phone, text):
+        message = ctx.room.local_participant.send_text(
+            f"To number ending {phone[-4:]}: {text}", topic="demo-sms", compress=False
+        )
+        # Tools run in another thread; the room lives in the main event loop.
+        asyncio.run_coroutine_threadsafe(message, loop).result(timeout=5)
+
+    return send
 
 
 def phone_transfer(call):
@@ -137,7 +158,7 @@ def build_session(call, record):
 
     @session.on("close")
     def on_close(event):
-        with closing(records.connect(receptionist.DB_PATH)) as conn:
+        with receptionist.open_db() as conn:
             record.save(conn, call.outcomes)
 
     return session
@@ -157,6 +178,8 @@ server = AgentServer()
 async def answer_call(ctx: JobContext):
     await asyncio.to_thread(receptionist.prepare_db)
     call = receptionist.Call(await get_caller_id(ctx))
+    if on_web_page(ctx):
+        call.send_sms = web_sms(ctx, asyncio.get_running_loop())
     record = records.CallRecord(call.caller_phone)
     session = build_session(call, record)
     await session.start(

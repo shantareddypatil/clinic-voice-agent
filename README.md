@@ -2,13 +2,14 @@
 
 An AI phone receptionist for a demo clinic. It talks with callers in **Kannada, Hindi and English**, books, reschedules and cancels appointments, and answers questions about the clinic.
 
-Built with LiveKit Agents, Gemini Live, LangGraph and SQLite. You can call it from a web page or a laptop microphone; a real phone line is not connected yet.
+Built with LiveKit Agents, Gemini Live, LangGraph, and SQLite or PostgreSQL. You can call it from a web page or a laptop microphone; a real phone line is not connected yet.
 
 ## What it does
 
 - Understands speech and replies by voice in the caller's language
 - Checks free slots, and books, reschedules and cancels appointments
 - Offers to use the caller's own number instead of asking for 10 digits
+- Sends a one-time code (OTP) before it shows, moves or cancels a booking
 - Answers questions only from [clinic_info.md](app/agent/clinic_info.md), and says so when it doesn't know
 - Connects the caller to a person with a short summary, or takes a message if nobody answers
 - Records call statistics for monitoring, without storing what was said
@@ -16,7 +17,7 @@ Built with LiveKit Agents, Gemini Live, LangGraph and SQLite. You can call it fr
 
 ## How it works
 
-![Architecture: the caller's voice goes through LiveKit Cloud to Gemini Live. Python booking rules prepare, ask and confirm before saving to SQLite. Clinic staff get messages and call reports, and a text chat uses the same rules.](docs/architecture.png)
+![Architecture: the caller's voice goes through LiveKit Cloud to Gemini Live. Python booking rules prepare, ask and confirm before saving to SQLite or PostgreSQL. Clinic staff get messages and call reports, and a text chat uses the same rules.](docs/architecture.png)
 
 The LLM handles the conversation. Code decides the facts and controls what gets saved.
 
@@ -31,9 +32,12 @@ The LLM handles the conversation. Code decides the facts and controls what gets 
 | Callers pause between phone digits | Code counts the digits and the agent asks only for the missing ones |
 | The LLM could read out the caller's full number | It only receives the last four digits |
 | The LLM sometimes passes on only some of the digits | Code compares them with what the caller was heard saying |
-| A caller could ask about someone else's booking | Callers can only see and change bookings made under the number they call from |
+| Caller ID can be faked, and web calls have none | Before showing, moving or cancelling a booking, the caller reads back a 6-digit code sent by SMS. New bookings need no code |
+| The LLM could leak or guess the code | Code creates and checks it. The LLM never sees it. Each code lasts 5 minutes and allows 3 tries, and a call can ask for 3 codes |
+| A caller could ask about someone else's booking | Callers can only see and change bookings of the number they proved with the code |
 | Staff may not answer a transfer | The agent returns to the caller and takes a message |
 | A public number could run up costs | Each call ends after 10 minutes |
+| The laptop and a server need different databases | The same booking code runs on SQLite or PostgreSQL. One setting, `DATABASE_URL`, picks it |
 | The LLM could invent clinic details | It answers only from the clinic file. The file is short, so it is in the prompt instead of using RAG |
 
 **Latency:** in test calls with recorded speech, the agent usually began replying 1 to 2 seconds after the caller stopped. In a full test call through LiveKit Cloud, the average was 2.5 seconds. A longer silence wait was tested for phone numbers, but it slowed every reply, so the digit check above was used instead.
@@ -77,6 +81,22 @@ Add your key to `.env`. Then run one of these (on macOS or Linux, use `.venv/bin
 
 The server keeps the LiveKit secret and gives each caller a pass for one private room, valid for 5 minutes to join and limited to the microphone.
 
+**One-time codes:** no SMS service is connected, because it costs money. The code shows up as a "Demo SMS" box on the call page, or in the terminal for the console and text chat. To send real SMS, replace `send_sms` in [receptionist.py](app/agent/receptionist.py) with an SMS provider.
+
+**PostgreSQL:** SQLite is used by default. To use PostgreSQL instead, start it with Docker and set `DATABASE_URL` in `.env`:
+
+```powershell
+docker compose up -d
+# in .env: DATABASE_URL=postgresql://clinic:clinic@127.0.0.1:5432/clinic
+```
+
+To run the tests on both databases:
+
+```powershell
+$env:TEST_DATABASE_URL="postgresql://clinic:clinic@127.0.0.1:5432/clinic_test"
+.venv\Scripts\python -m pytest
+```
+
 Try: *"Somavara sanje aidu gantege appointment beku"* (I want an appointment on Monday at 5 PM).
 
 ## Monitoring and privacy
@@ -93,19 +113,22 @@ Try: *"Somavara sanje aidu gantege appointment beku"* (I want an appointment on 
 app/
   agent/                 the brain
     receptionist.py      tools and confirmation rule
+    otp.py               one-time codes
     prompt.py            instructions for the LLM
     clinic_info.md       clinic details used for answers
   channels/              ways to talk to the agent
     voice.py             voice agent, caller ID and human handoff
     chat.py              text version for testing
   database/
+    db.py                same code for SQLite and PostgreSQL
     booking.py           slots and booking rules
     records.py           messages, call statistics and data deletion
   web/
     server.py            gives each caller a pass
     call.html            the call page
   admin.py               commands for clinic staff
-tests/                   automated tests
+tests/                   automated tests, on SQLite and PostgreSQL
+docker-compose.yml       local PostgreSQL
 ```
 
 ## Limits
@@ -113,9 +136,10 @@ tests/                   automated tests
 This is a learning project and is not ready for real customers. It would still need:
 
 - A phone line. Caller ID and human transfer have only been tested with simulated calls
-- OTP checks before changing a booking, because caller ID can be faked
+- An SMS provider. The demo shows the code on screen, so it proves nothing about the phone yet
+- Limits on codes across calls, not only within one call
 - Encryption and a legal privacy review
-- Alerts, load tests and a server database such as PostgreSQL
+- Alerts and load tests
 
 The confirmation rule checks that the caller replied, but the LLM still judges whether the reply meant yes.
 

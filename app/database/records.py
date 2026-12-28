@@ -11,7 +11,7 @@ KEEP_DAYS = 90
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY,
+    id {ID},
     created TEXT NOT NULL,
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS messages (
     done INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS calls (
-    id INTEGER PRIMARY KEY,
+    id {ID},
     started TEXT NOT NULL,
     caller TEXT NOT NULL,        -- last four digits only
     seconds INTEGER NOT NULL,
@@ -32,14 +32,14 @@ CREATE TABLE IF NOT EXISTS calls (
 """
 
 
-def connect(path):
-    conn = booking.connect(path)
-    conn.executescript(SCHEMA)
+def connect(target=None):
+    conn = booking.connect(target)
+    conn.create_tables(SCHEMA)
     return conn
 
 
 def save_message(conn, name, phone, message):
-    with conn:
+    with conn.transaction():
         conn.execute(
             "INSERT INTO messages(created, name, phone, message) VALUES (?, ?, ?, ?)",
             (datetime.now().isoformat(timespec="minutes"), name, phone, message),
@@ -68,7 +68,7 @@ class CallRecord:
         seconds = round((datetime.now() - self.started).total_seconds())
         average = round(sum(self.replies) / len(self.replies), 2) if self.replies else None
         slowest = round(max(self.replies), 2) if self.replies else None
-        with conn:
+        with conn.transaction():
             conn.execute(
                 """INSERT INTO calls(started, caller, seconds, turns, avg_reply, slowest_reply, errors, outcomes)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -80,7 +80,7 @@ class CallRecord:
 def delete_old(conn, days=KEEP_DAYS):
     """Delete personal data we no longer need."""
     limit = (datetime.now() - timedelta(days=days)).isoformat(timespec="minutes")
-    with conn:
+    with conn.transaction():
         conn.execute(
             "DELETE FROM appointments WHERE slot_id IN (SELECT id FROM slots WHERE start < ?)", (limit,)
         )
@@ -91,7 +91,7 @@ def delete_old(conn, days=KEEP_DAYS):
 def delete_person(conn, phone) -> int:
     """Delete the appointments and messages of one phone number."""
     phone = booking.clean_phone(phone)
-    with conn:
+    with conn.transaction():
         count = conn.execute("DELETE FROM appointments WHERE phone = ?", (phone,)).rowcount
         count += conn.execute("DELETE FROM messages WHERE phone = ?", (phone,)).rowcount
     return count

@@ -27,6 +27,7 @@ The LLM handles the conversation. Code decides the facts and controls what gets 
 |---|---|
 | Two callers want the same slot | A partial unique index allows one active booking per slot |
 | A retry could book twice | Each booking has a unique request ID, created by code |
+| A caller changes their mind after booking, and the LLM books again instead of moving it | Code refuses a second booking in the same call until the bot has asked "move it or book another?" and the caller has answered |
 | A failed reschedule could lose the old slot | The booking moves in a single update |
 | The LLM could save without permission | `prepare` and `confirm` are separate. `confirm` is refused unless the details were read out and the caller replied |
 | Callers pause between phone digits | Code counts the digits and the agent asks only for the missing ones |

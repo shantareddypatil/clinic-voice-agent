@@ -100,6 +100,52 @@ def test_reschedule_and_cancel(call):
     assert call.find_bookings()["bookings"] == []
 
 
+def test_changing_mind_after_booking_does_not_book_twice(call):
+    first, second = slots(call)[:2]
+    call.prepare_booking("Ravi", "caller_id", first)
+    booked = customer_says_yes(call)["appointment_id"]
+    # "Actually, make it 11" - the LLM tries to book again instead of moving the booking
+    result = call.prepare_booking("Ravi", "caller_id", second)
+    assert result["error"] == "already_booked_in_this_call"
+    assert [(b["appointment_id"], b["name"]) for b in result["booked_in_this_call"]] == [(booked, "Ravi")]
+    # Saying it is another booking does not help until the customer was asked and answered
+    assert call.prepare_booking("Ravi", "caller_id", second, another_booking=True)["ok"] is False
+    # The right way: move it. A booking made in this call needs no code.
+    assert call.prepare_reschedule(booked, second)["ok"]
+    assert customer_says_yes(call)["ok"]
+    assert [b["start"] for b in saved_bookings()] == [slot_start(second)]
+
+
+def test_second_booking_only_after_the_customer_answers(call):
+    first, second, third = slots(call)[:3]
+    call.prepare_booking("Ravi", "caller_id", first)
+    customer_says_yes(call)
+    call.prepare_booking("Sita", "caller_id", second)  # refused: the bot must ask first
+    call.bot_spoke()  # "Move it, or book another one?"
+    call.customer_spoke("another one, for my mother")
+    result = call.prepare_booking("Sita", "caller_id", second, another_booking=True)
+    assert result["ask_customer_to_confirm"]["note"] == "this_is_an_extra_booking_the_earlier_one_stays"
+    assert customer_says_yes(call)["ok"]
+    assert len(saved_bookings()) == 2
+    # A third booking needs a new question
+    assert call.prepare_booking("Raju", "caller_id", third, another_booking=True)["ok"] is False
+
+
+def test_booking_from_this_call_can_be_cancelled_without_code(call):
+    call.prepare_booking("Ravi", "caller_id", slots(call)[0])
+    booked = customer_says_yes(call)["appointment_id"]
+    assert call.prepare_cancel(booked)["ok"]
+    assert customer_says_yes(call)["ok"]
+    assert saved_bookings() == []
+    # A new call from the same number still needs the code
+    assert receptionist.Call("+91" + CALLER).prepare_cancel(booked)["error"] == "phone_not_verified"
+
+
+def slot_start(slot_id):
+    with receptionist.open_db() as conn:
+        return conn.execute("SELECT start FROM slots WHERE id = ?", (slot_id,)).fetchone()["start"]
+
+
 def test_slot_taken_while_customer_was_deciding(call):
     slot = slots(call)[0]
     call.prepare_booking("Ravi", "caller_id", slot)
@@ -274,11 +320,12 @@ def test_caller_cannot_see_or_change_other_peoples_bookings(call):
 def test_bookings_are_locked_until_the_code_is_checked(call):
     call.prepare_booking("Ravi", "caller_id", slots(call)[0])  # booking needs no code
     booked = customer_says_yes(call)["appointment_id"]
+    later = receptionist.Call("+91" + CALLER)  # the same number calls again another day
     # Caller ID alone is not enough: it can be faked.
-    for result in (call.find_bookings(), call.prepare_cancel(booked), call.prepare_reschedule(booked, 1)):
+    for result in (later.find_bookings(), later.prepare_cancel(booked), later.prepare_reschedule(booked, 1)):
         assert result["error"] == "phone_not_verified"
-    verify(call)
-    assert [b["appointment_id"] for b in call.find_bookings()["bookings"]] == [booked]
+    verify(later)
+    assert [b["appointment_id"] for b in later.find_bookings()["bookings"]] == [booked]
 
 
 def test_the_llm_never_sees_the_code(call):

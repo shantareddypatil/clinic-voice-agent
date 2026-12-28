@@ -60,17 +60,23 @@ class Call:
         self.last_words = ""  # what the customer said last, used to check phone digits
         self.outcomes = []  # what was achieved, for the call report
         self.phone_check = otp.PhoneCheck()
+        self.booked_here = {}  # appointment_id -> phone, for bookings made in this call
+        self.second_booking = None  # "asked" -> "read_out" -> "answered", like a change
         self.send_sms = demo_sms  # channels/voice.py shows it on the web call page instead
 
     # The text and voice apps report who spoke. The LLM cannot call these.
     def bot_spoke(self):
         if self.stage == "prepared":
             self.stage = "read_out"
+        if self.second_booking == "asked":
+            self.second_booking = "read_out"
 
     def customer_spoke(self, words=""):
         self.last_words = words
         if self.stage == "read_out":
             self.stage = "answered"
+        if self.second_booking == "read_out":
+            self.second_booking = "answered"
 
     def _prepare(self, save, **details):
         self.pending, self.stage, self.action = save, "prepared", details["action"]
@@ -160,11 +166,27 @@ class Call:
             ],
         }
 
-    def prepare_booking(self, name: str, phone: str, slot_id: int) -> dict:
-        """Get a new booking ready. Saves nothing. phone is 10 digits, or "caller_id"."""
+    def prepare_booking(self, name: str, phone: str, slot_id: int, another_booking: bool = False) -> dict:
+        """Get a new booking ready. Saves nothing. phone is 10 digits, or "caller_id".
+        another_booking: true only if the customer said they want a second booking, not a move."""
         number = self._phone(phone)
         if not number:
             return {"ok": False, "error": "invalid_phone"}
+        if self.booked_here and not (another_booking and self.second_booking == "answered"):
+            # A customer who changes their mind usually wants to move the booking, not add one.
+            # The LLM must ask, and the customer must answer, before a second booking.
+            self.second_booking = "asked"
+            with open_db() as conn:
+                rows = [self._own_booking(conn, i, p) for i, p in self.booked_here.items()]
+            return {
+                "ok": False,
+                "error": "already_booked_in_this_call",
+                "booked_in_this_call": [
+                    {"appointment_id": r["appointment_id"], "name": r["name"], "when": _when(r["start"])}
+                    for r in rows if r
+                ],
+                "next_step": "ask_if_they_want_to_move_that_booking_or_make_another_one",
+            }
         with open_db() as conn:
             start = booking.free_slot_start(conn, slot_id)
         if not start:
@@ -172,25 +194,29 @@ class Call:
         request_id = uuid.uuid4().hex  # made once here, so a retry cannot book twice
 
         def save(conn):
-            return booking.book_appointment(conn, name, number, slot_id, request_id)
+            result = booking.book_appointment(conn, name, number, slot_id, request_id)
+            if result["ok"]:
+                self.booked_here[result["appointment_id"]] = number
+                self.second_booking = None  # a third booking needs a new question
+            return result
 
-        return self._prepare(
-            save, action="book", name=name, phone=self._phone_label(number), when=_when(start)
-        )
+        details = {"name": name, "phone": self._phone_label(number), "when": _when(start)}
+        if self.booked_here:
+            details["note"] = "this_is_an_extra_booking_the_earlier_one_stays"
+        return self._prepare(save, action="book", **details)
 
     def prepare_reschedule(self, appointment_id: int, new_slot_id: int) -> dict:
         """Get a change of time ready. Saves nothing."""
-        if not self.phone_check.verified:
+        phone = self._phone_for(appointment_id)
+        if not phone:
             return NOT_VERIFIED
         with open_db() as conn:
-            old = self._own_booking(conn, appointment_id)
+            old = self._own_booking(conn, appointment_id, phone)
             start = booking.free_slot_start(conn, new_slot_id)
         if not old:
             return {"ok": False, "error": "booking_not_found"}
         if not start:
             return {"ok": False, "error": "slot_not_available"}
-
-        phone = self.phone_check.verified
 
         def save(conn):
             return booking.reschedule(conn, appointment_id, phone, new_slot_id)
@@ -201,17 +227,19 @@ class Call:
 
     def prepare_cancel(self, appointment_id: int) -> dict:
         """Get a cancellation ready. Saves nothing."""
-        if not self.phone_check.verified:
+        phone = self._phone_for(appointment_id)
+        if not phone:
             return NOT_VERIFIED
         with open_db() as conn:
-            old = self._own_booking(conn, appointment_id)
+            old = self._own_booking(conn, appointment_id, phone)
         if not old:
             return {"ok": False, "error": "booking_not_found"}
 
-        phone = self.phone_check.verified
-
         def save(conn):
-            return booking.cancel(conn, appointment_id, phone)
+            result = booking.cancel(conn, appointment_id, phone)
+            if result["ok"]:
+                self.booked_here.pop(appointment_id, None)
+            return result
 
         return self._prepare(save, action="cancel", name=old["name"], when=_when(old["start"]))
 
@@ -242,9 +270,13 @@ class Call:
         self.outcomes.append("message")
         return {"ok": True}
 
-    def _own_booking(self, conn, appointment_id):
-        """Privacy rule: a caller can only see and change bookings of the number they proved."""
-        rows = booking.find_bookings(conn, self.phone_check.verified or "")
+    def _phone_for(self, appointment_id):
+        """Who may change this booking: one made in this call, or one of the number proved by code."""
+        return self.booked_here.get(appointment_id) or self.phone_check.verified
+
+    def _own_booking(self, conn, appointment_id, phone):
+        """Privacy rule: a caller can only change bookings under the number they may use."""
+        rows = booking.find_bookings(conn, phone)
         return next((r for r in rows if r["appointment_id"] == appointment_id), None)
 
     def tools(self):

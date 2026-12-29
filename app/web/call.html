@@ -22,8 +22,7 @@
   #words { list-style: none; margin: 14px 0 0; padding: 0; max-height: 45vh; overflow-y: auto; }
   #words li { padding: 10px 0; border-top: 1px solid #d5ded9; overflow-wrap: anywhere; }
   #words b { display: block; font-size: 14px; color: #55655d; }
-  #sms { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: #fff7e0; border: 1px solid #e8d08a; }
-  #sms b { display: block; font-size: 14px; color: #7a5d00; }
+  #sent { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: #fff7e0; border: 1px solid #e8d08a; }
 </style>
 </head>
 <body>
@@ -32,7 +31,7 @@
   <p class="muted">Talk to our AI assistant in Kannada, Hindi or English. This is a demo, so please use a made-up name and phone number.</p>
   <button id="call">Call the clinic</button>
   <p id="status" role="status"></p>
-  <div id="sms" role="alert" hidden><b>Demo SMS (no real SMS is sent)</b><span></span></div>
+  <div id="sent" role="status" hidden></div>
   <ul id="words"></ul>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.26.3/dist/livekit-client.umd.min.js"></script>
@@ -40,7 +39,7 @@
 const button = document.getElementById("call");
 const status = document.getElementById("status");
 const words = document.getElementById("words");
-const sms = document.getElementById("sms");
+const sent = document.getElementById("sent");
 let room = null;
 
 function ended(message) {
@@ -71,7 +70,7 @@ function showWords(segments, speaker) {
 async function startCall() {
   button.disabled = true;
   words.replaceChildren();
-  sms.hidden = true;
+  sent.hidden = true;
   status.textContent = "Connecting…";
   const call = new LivekitClient.Room();
   const { RoomEvent } = LivekitClient;
@@ -79,9 +78,9 @@ async function startCall() {
     if (track.kind === "audio") { document.body.append(track.attach()); status.textContent = "Connected. You can speak now."; }
   });
   call.on(RoomEvent.TranscriptionReceived, showWords);
-  call.registerTextStreamHandler("demo-sms", async reader => {
-    sms.lastChild.textContent = await reader.readAll();
-    sms.hidden = false;
+  call.registerTextStreamHandler("code-sent", async reader => {
+    sent.textContent = await reader.readAll();
+    sent.hidden = false;
   });
   call.on(RoomEvent.Disconnected, () => { if (room) ended("Call ended."); });
   try {

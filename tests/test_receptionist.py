@@ -232,7 +232,23 @@ def test_caller_id_from_phone_line_and_laptop(monkeypatch):
     assert asyncio.run(voice.get_caller_id(ctx)) == "+919845054321"
 
 
-def test_demo_sms_goes_to_the_web_page_only(monkeypatch):
+def test_web_page_never_gets_the_code(capsys):
+    sent = []
+
+    async def send_text(text, **options):
+        sent.append((text, options))
+
+    async def run():
+        ctx = SimpleNamespace(room=SimpleNamespace(local_participant=SimpleNamespace(send_text=send_text)))
+        send = voice.web_sms(ctx, asyncio.get_running_loop())
+        await asyncio.to_thread(send, "9845011111", "Your Sunrise Clinic code is 482913.")
+
+    asyncio.run(run())
+    assert sent == [("Code sent to number ending 1111", {"topic": "code-sent", "compress": False})]
+    assert "482913" in capsys.readouterr().out  # the tester reads it in the terminal
+
+
+def test_only_web_calls_show_the_code_sent_note(monkeypatch):
     def room_with(kind):
         caller = SimpleNamespace(kind=kind)
         return SimpleNamespace(is_fake_job=lambda: False, room=SimpleNamespace(remote_participants={"c": caller}))

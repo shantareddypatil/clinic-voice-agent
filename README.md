@@ -82,7 +82,7 @@ Add your key to `.env`. Then run one of these (on macOS or Linux, use `.venv/bin
 
 The server keeps the LiveKit secret and gives each caller a pass for one private room, valid for 5 minutes to join and limited to the microphone.
 
-**One-time codes:** no SMS service is connected, because it costs money. The code shows up as a "Demo SMS" box on the call page, or in the terminal for the console and text chat. To send real SMS, replace `send_sms` in [receptionist.py](app/agent/receptionist.py) with an SMS provider.
+**One-time codes:** no SMS service is connected, because it costs money. The code is printed only in the terminal that runs the bot, so read it from there when you test. The call page just says "Code sent to number ending 1111", because a caller who could see the code would pass the check. To send real SMS, replace `send_sms` in [receptionist.py](app/agent/receptionist.py) with an SMS provider.
 
 **PostgreSQL:** SQLite is used by default. To use PostgreSQL instead, start it with Docker and set `DATABASE_URL` in `.env`:
 

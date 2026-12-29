@@ -71,12 +71,13 @@ def on_web_page(ctx: JobContext) -> bool:
 
 
 def web_sms(ctx: JobContext, loop):
-    """Show the demo SMS on the call page, because there is no paid SMS service.
-    A real clinic would send it with an SMS provider here instead."""
+    """Print the code in the terminal, and tell the call page only that it was sent.
+    The page must never get the code: whoever is calling could read it and pass the check."""
 
     def send(phone, text):
+        receptionist.demo_sms(phone, text)
         message = ctx.room.local_participant.send_text(
-            f"To number ending {phone[-4:]}: {text}", topic="demo-sms", compress=False
+            f"Code sent to number ending {phone[-4:]}", topic="code-sent", compress=False
         )
         # Tools run in another thread; the room lives in the main event loop.
         asyncio.run_coroutine_threadsafe(message, loop).result(timeout=5)

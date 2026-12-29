@@ -42,7 +42,7 @@ GIVE_UP = "offer_to_connect_to_staff"
 
 
 def demo_sms(phone, text):
-    """No paid SMS service, so the 'SMS' is printed where the tester can see it."""
+    """No paid SMS service, so the 'SMS' is printed in the terminal. Only the tester sees it."""
     print(f"\n   [demo SMS to number ending {phone[-4:]}] {text}\n", flush=True)
 
 
@@ -62,7 +62,7 @@ class Call:
         self.phone_check = otp.PhoneCheck()
         self.booked_here = {}  # appointment_id -> phone, for bookings made in this call
         self.second_booking = None  # "asked" -> "read_out" -> "answered", like a change
-        self.send_sms = demo_sms  # channels/voice.py shows it on the web call page instead
+        self.send_sms = demo_sms  # channels/voice.py also tells the web call page
 
     # The text and voice apps report who spoke. The LLM cannot call these.
     def bot_spoke(self):
